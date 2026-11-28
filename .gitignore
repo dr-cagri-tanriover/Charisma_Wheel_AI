@@ -72,3 +72,21 @@ datasets/
 *.parquet
 *.sqlite
 *.db
+
+# --- Spec files (kept locally, not tracked) ---
+prompts/
+
+# --- Runtime outputs ---
+logs/
+pdf_output/
+offensive_ai_messages/
+charisma_wheel_ai.lock
+
+# --- Google credentials and tokens ---
+credentials*.json
+client_secret*.json
+service_account*.json
+token.json
+
+# --- Claude Code local settings ---
+.claude/settings.local.json
