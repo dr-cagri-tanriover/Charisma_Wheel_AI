@@ -6,12 +6,10 @@ import pytest
 
 from charisma_wheel_ai.config import PROJECT_ROOT, ConfigError, load_settings
 
-NO_FILE = Path("does-not-exist.env")
-
 REQUIRED = {
     "GOOGLE_SHEET_ID": "sheet-123",
     "GOOGLE_SHEET_TAB_NAME": "Responses",
-    "GOOGLE_CREDENTIALS_FILE": "creds/fake.json",
+    "GOOGLE_CREDENTIALS_FILE": "/secrets/fake.json",
     "SMTP_HOST": "smtp.example.com",
     "SMTP_PORT": "465",
     "SMTP_USERNAME": "sender@example.com",
@@ -25,7 +23,7 @@ REQUIRED = {
 
 
 def load(environ, base_dir=Path("/base")):
-    return load_settings(env_file=NO_FILE, environ=environ, base_dir=base_dir)
+    return load_settings(env_file=None, environ=environ, base_dir=base_dir)
 
 
 def test_defaults_applied():
@@ -47,12 +45,12 @@ def test_relative_paths_resolve_against_base_dir_and_absolute_kept():
     assert s.paths.log_dir == Path("/base/logs")
     assert s.paths.offensive_messages_dir == Path("/base/offensive_ai_messages")
     assert s.paths.lock_file == Path("/base/charisma_wheel_ai.lock")
-    assert s.sheet.credentials_file == Path("/base/creds/fake.json")
+    assert s.sheet.credentials_file == Path("/secrets/fake.json")
     assert s.paths.pdf_output_dir == Path("/abs/pdfs")
 
 
 def test_default_base_dir_is_project_root():
-    s = load_settings(env_file=NO_FILE, environ=REQUIRED)
+    s = load_settings(env_file=None, environ=REQUIRED)
     assert s.paths.log_dir == PROJECT_ROOT / "logs"
 
 
@@ -146,3 +144,96 @@ def test_env_example_loads_cleanly():
     assert s.smtp.port == 465
     assert s.imap.port == 993
     assert s.ollama.model == "qwen3:8b"
+
+
+# --- secrets stay outside the project folder ---------------------------------
+
+
+def test_no_default_env_file_is_ever_opened(monkeypatch):
+    import charisma_wheel_ai.config as config
+
+    def boom(*args, **kwargs):
+        raise AssertionError("an env file must never be read unless one is passed in")
+
+    monkeypatch.setattr(config, "dotenv_values", boom)
+    assert not hasattr(config, "DEFAULT_ENV_FILE")
+    s = load_settings(environ=REQUIRED)
+    assert s.sheet.sheet_id == "sheet-123"
+
+
+def test_env_file_inside_project_is_refused():
+    inside = PROJECT_ROOT / "charisma_wheel_ai.env"
+    with pytest.raises(ConfigError) as exc:
+        load_settings(env_file=inside, environ={})
+    assert "outside the project folder" in str(exc.value)
+
+
+def test_env_file_in_a_project_subfolder_is_refused():
+    with pytest.raises(ConfigError):
+        load_settings(env_file=PROJECT_ROOT / "tests" / "x.env", environ={})
+
+
+def test_explicit_env_file_that_does_not_exist_is_an_error(tmp_path):
+    with pytest.raises(ConfigError) as exc:
+        load_settings(env_file=tmp_path / "missing.env", environ={})
+    assert str(exc.value) == "Configuration error (invalid: env file (not found))"
+
+
+def test_credentials_file_inside_project_is_refused():
+    env = {**REQUIRED, "GOOGLE_CREDENTIALS_FILE": str(PROJECT_ROOT / "service_account.json")}
+    with pytest.raises(ConfigError) as exc:
+        load(env)
+    assert exc.value.invalid == ["GOOGLE_CREDENTIALS_FILE"]
+    assert str(PROJECT_ROOT) not in str(exc.value)
+
+
+def test_credentials_file_in_project_subfolder_is_refused():
+    env = {**REQUIRED, "GOOGLE_CREDENTIALS_FILE": str(PROJECT_ROOT / "a" / "b" / "key.json")}
+    with pytest.raises(ConfigError):
+        load(env)
+
+
+def test_relative_credentials_path_is_refused():
+    env = {**REQUIRED, "GOOGLE_CREDENTIALS_FILE": "creds/fake.json"}
+    with pytest.raises(ConfigError) as exc:
+        load(env)
+    assert exc.value.invalid == ["GOOGLE_CREDENTIALS_FILE"]
+
+
+def test_credentials_path_with_tilde_is_expanded_and_allowed(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    env = {**REQUIRED, "GOOGLE_CREDENTIALS_FILE": "~/secrets/key.json"}
+    s = load(env)
+    assert s.sheet.credentials_file == tmp_path / "secrets" / "key.json"
+
+
+def test_env_file_outside_project_is_used_and_environ_not_needed(tmp_path):
+    env_file = tmp_path / "charisma_wheel_ai.env"
+    env_file.write_text("\n".join(f"{k}={v}" for k, v in REQUIRED.items()) + "\n", encoding="utf-8")
+    s = load_settings(env_file=env_file, environ={})
+    assert s.sheet.credentials_file == Path("/secrets/fake.json")
+
+
+def test_load_sheet_settings_needs_only_the_google_variables(tmp_path):
+    from charisma_wheel_ai.config import load_sheet_settings
+
+    env_file = tmp_path / "charisma_wheel_ai.env"
+    env_file.write_text(
+        "GOOGLE_SHEET_ID=sheet-123\nGOOGLE_SHEET_TAB_NAME=Responses\nGOOGLE_CREDENTIALS_FILE=/secrets/fake.json\n",
+        encoding="utf-8",
+    )
+    sheet = load_sheet_settings(env_file=env_file, environ={})
+    assert (sheet.sheet_id, sheet.tab_name) == ("sheet-123", "Responses")
+    assert sheet.credentials_file == Path("/secrets/fake.json")
+
+
+def test_load_sheet_settings_applies_the_same_safety_rules(tmp_path):
+    from charisma_wheel_ai.config import load_sheet_settings
+
+    with pytest.raises(ConfigError) as exc:
+        load_sheet_settings(env_file=None, environ={"GOOGLE_SHEET_ID": "x", "GOOGLE_CREDENTIALS_FILE": "key.json"})
+    assert str(exc.value) == "Configuration error (missing: GOOGLE_SHEET_TAB_NAME; invalid: GOOGLE_CREDENTIALS_FILE)"
+    with pytest.raises(ConfigError):
+        load_sheet_settings(env_file=PROJECT_ROOT / "x.env", environ={})
+    with pytest.raises(ConfigError):
+        load_sheet_settings(env_file=tmp_path / "nope.env", environ={})

@@ -51,6 +51,52 @@ def setup_logging(log_dir: Path | str, level: int = logging.INFO) -> logging.Log
     return logger
 
 
+_MAX_FIELD_LENGTH = 200
+
+
+def _clean(value: str) -> str:
+    """Make a value safe for a one-line log entry.
+
+    Line breaks and other control characters become spaces, so a value from the
+    sheet can never create extra log lines. Very long values are shortened.
+    """
+    text = "".join(" " if (ch.isspace() or not ch.isprintable()) else ch for ch in str(value))
+    text = " ".join(text.split())
+    if len(text) > _MAX_FIELD_LENGTH:
+        text = text[:_MAX_FIELD_LENGTH] + "..."
+    return text
+
+
+clean_log_value = _clean
+
+
+def disable_logging() -> None:
+    """Send this app's log lines nowhere (used by the owner-run live scripts).
+
+    Removes file handlers and adds a null handler with propagation off, so
+    nothing reaches the screen either. Production code logs exactly as before.
+    """
+    logger = get_logger()
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
+    logger.addHandler(logging.NullHandler())
+    logger.propagate = False
+
+
+def log_run_event(
+    step: str,
+    result: str,
+    reason: str | None = None,
+    level: int = logging.INFO,
+) -> None:
+    """Log a step that is not tied to one user (for example reading the sheet)."""
+    message = f"step={step} | result={result}"
+    if reason:
+        message += f" | reason={_clean(reason)}"
+    get_logger().log(level, message)
+
+
 def log_user_step(
     user: UserRef,
     step: str,
@@ -60,9 +106,9 @@ def log_user_step(
 ) -> None:
     """Log one processing step for one user."""
     message = (
-        f"Session={user.session_id} | Name={user.name} | Email={user.email} "
-        f"| step={step} | result={result}"
+        f"Session={_clean(user.session_id)} | Name={_clean(user.name)} "
+        f"| Email={_clean(user.email)} | step={step} | result={result}"
     )
     if reason:
-        message += f" | reason={reason}"
+        message += f" | reason={_clean(reason)}"
     get_logger().log(level, message)

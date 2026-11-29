@@ -1,4 +1,9 @@
-"""Load and validate application settings from a .env file and the environment.
+"""Load and validate application settings.
+
+Secrets never live inside the project folder. Settings come from the real
+environment (for example systemd EnvironmentFile) and, optionally, from an env
+file whose path is passed in explicitly. There is no default .env lookup. An env
+file or Google key file inside the project folder is refused.
 
 Error messages list variable names only, never values, so secrets such as
 passwords cannot leak into logs or tracebacks.
@@ -14,7 +19,10 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ENV_FILE = PROJECT_ROOT / ".env"
+
+# The tracked template with placeholders only. It is the one env file that may
+# sit inside the project folder.
+TEMPLATE_ENV_FILE_NAME = ".env.example"
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
@@ -151,6 +159,16 @@ class _Reader:
             return default
         return number
 
+    def secret_file_path(self, name: str) -> Path:
+        """A file that holds secrets: absolute (or ~), and outside the project."""
+        value = self.text(name)
+        if not value:
+            return Path()
+        path = Path(value).expanduser()
+        if not path.is_absolute() or _is_inside(path, PROJECT_ROOT):
+            self.invalid.append(name)
+        return path
+
     def path(self, name: str, default: str | None = None) -> Path:
         path = Path(self.text(name, default))
         if not path.is_absolute():
@@ -158,24 +176,71 @@ class _Reader:
         return path
 
 
+def _is_inside(path: Path, folder: Path) -> bool:
+    try:
+        path.resolve().relative_to(folder.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _collect_values(
+    env_file: Path | str | None, environ: Mapping[str, str] | None
+) -> dict[str, str]:
+    """Env file values (if a file is given) overridden by environment variables."""
+    values: dict[str, str] = {}
+    if env_file is not None:
+        env_path = Path(env_file).expanduser()
+        if env_path.name != TEMPLATE_ENV_FILE_NAME and _is_inside(env_path, PROJECT_ROOT):
+            raise ConfigError([], ["env file (must be outside the project folder)"])
+        if not env_path.is_file():
+            raise ConfigError([], ["env file (not found)"])
+        values.update(
+            {
+                key: value
+                for key, value in dotenv_values(env_path).items()
+                if value is not None
+            }
+        )
+    values.update(os.environ if environ is None else environ)
+    return values
+
+
+def load_sheet_settings(
+    env_file: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> SheetSettings:
+    """Load only the Google Sheet settings (used by the live check scripts).
+
+    Same rules as load_settings (explicit env file outside the project, key file
+    outside the project), but SMTP, IMAP and the other settings are not needed.
+    """
+    r = _Reader(_collect_values(env_file, environ), PROJECT_ROOT)
+    sheet = SheetSettings(
+        sheet_id=r.text("GOOGLE_SHEET_ID"),
+        tab_name=r.text("GOOGLE_SHEET_TAB_NAME"),
+        credentials_file=r.secret_file_path("GOOGLE_CREDENTIALS_FILE"),
+    )
+    if r.missing or r.invalid:
+        raise ConfigError(r.missing, r.invalid)
+    return sheet
+
+
 def load_settings(
     env_file: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
     base_dir: Path | str | None = None,
 ) -> Settings:
-    """Build Settings from a .env file overridden by environment variables.
+    """Build Settings from an optional env file overridden by environment variables.
 
-    A missing .env file is allowed. Relative paths resolve against base_dir
-    (default: the project root). All problems are reported at once through
-    ConfigError, naming variables only.
+    env_file is never guessed. Pass None to use the environment only (the
+    systemd service does this). A given env file must exist and must not be
+    inside the project folder. GOOGLE_CREDENTIALS_FILE must be an absolute path
+    (or start with ~) outside the project folder. Other relative paths (logs,
+    PDFs and so on) resolve against base_dir (default: the project root).
+    All problems are reported at once through ConfigError, naming variables only.
     """
-    env_path = Path(env_file) if env_file is not None else DEFAULT_ENV_FILE
-    values: dict[str, str] = {
-        key: value
-        for key, value in dotenv_values(env_path).items()
-        if value is not None
-    }
-    values.update(os.environ if environ is None else environ)
+    values = _collect_values(env_file, environ)
     root = Path(base_dir) if base_dir is not None else PROJECT_ROOT
 
     r = _Reader(values, root)
@@ -183,7 +248,7 @@ def load_settings(
         sheet=SheetSettings(
             sheet_id=r.text("GOOGLE_SHEET_ID"),
             tab_name=r.text("GOOGLE_SHEET_TAB_NAME"),
-            credentials_file=r.path("GOOGLE_CREDENTIALS_FILE"),
+            credentials_file=r.secret_file_path("GOOGLE_CREDENTIALS_FILE"),
         ),
         smtp=SmtpSettings(
             host=r.text("SMTP_HOST"),
